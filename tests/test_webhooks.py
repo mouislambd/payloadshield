@@ -24,7 +24,16 @@ from app import main
 from app.audit import AuditAction, AuditStatus
 from app.config import settings
 from app.handlers.base import BaseWebhookHandler
+from app.handlers.bkash import BkashWebhookHandler
+from app.handlers.creators import (
+    BkashHandlerCreator,
+    GitHubHandlerCreator,
+    StripeHandlerCreator,
+    WebhookHandlerCreator,
+)
 from app.handlers.factory import WebhookHandlerFactory
+from app.handlers.github import GitHubWebhookHandler
+from app.handlers.stripe import StripeWebhookHandler
 from app.storage import EventStore
 
 GITHUB_PAYLOAD = {
@@ -295,22 +304,45 @@ def test_non_object_json_returns_400(client: TestClient) -> None:
     assert main.store.count() == 0
 
 
-def test_factory_registry_is_extensible(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_creators_are_abstract_and_produce_handlers() -> None:
+    with pytest.raises(TypeError):
+        WebhookHandlerCreator()
+
+    products = (
+        (GitHubHandlerCreator(), GitHubWebhookHandler),
+        (BkashHandlerCreator(), BkashWebhookHandler),
+        (StripeHandlerCreator(), StripeWebhookHandler),
+    )
+    for creator, handler_class in products:
+        handler = creator.create_handler()
+        assert isinstance(handler, handler_class)
+        assert handler.source == creator.source
+
+    assert isinstance(WebhookHandlerFactory.create("stripe"), StripeWebhookHandler)
+
+
+def test_factory_creator_registry_is_extensible() -> None:
     class DummyHandler(BaseWebhookHandler):
         source = "dummy"
         secret_default = "dummy-secret"
 
-    original = dict(WebhookHandlerFactory._registry)
+    class DummyCreator(WebhookHandlerCreator):
+        source = "dummy"
+
+        def create_handler(self) -> BaseWebhookHandler:
+            return DummyHandler(self.secret)
+
+    original = dict(WebhookHandlerFactory._creators)
     try:
-        WebhookHandlerFactory.register(DummyHandler)
+        WebhookHandlerFactory.register_creator(DummyCreator)
         assert WebhookHandlerFactory.is_supported("DUMMY")
         assert isinstance(WebhookHandlerFactory.create("dummy"), DummyHandler)
         assert "stripe" in WebhookHandlerFactory.sources()
         WebhookHandlerFactory.unregister("dummy")
         assert not WebhookHandlerFactory.is_supported("dummy")
     finally:
-        WebhookHandlerFactory._registry.clear()
-        WebhookHandlerFactory._registry.update(original)
+        WebhookHandlerFactory._creators.clear()
+        WebhookHandlerFactory._creators.update(original)
 
 
 def test_audit_trail_records_outcomes_without_secrets(client: TestClient) -> None:

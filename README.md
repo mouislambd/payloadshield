@@ -31,7 +31,8 @@ payloadshield/
 │   └── handlers/
 │       ├── __init__.py
 │       ├── base.py        # declarative BaseWebhookHandler (ABC)
-│       ├── factory.py     # WebhookHandlerFactory registry
+│       ├── creators.py    # WebhookHandlerCreator + concrete creators
+│       ├── factory.py     # source -> creator registry facade
 │       ├── github.py
 │       ├── bkash.py
 │       └── stripe.py
@@ -45,24 +46,27 @@ payloadshield/
 ### Factory Method design
 
 Routes never import a concrete handler: they call
-`WebhookHandlerFactory.create(source)`, which resolves the source via a flat
-registry (no `if/elif` chains). `BaseWebhookHandler` owns the template methods
-(`verify_signature`, `sanitize`, `build_replay_envelope`) and the single shared
-HMAC helper. Concrete handlers are declarations of `source`, `secret_default`,
-optional `signature_prefix`, `mask_rules` and replay field paths. Only Stripe
-overrides verification because its signed message includes a timestamp.
+`WebhookHandlerFactory.create(source)`, which looks the source up in a registry
+of creators and delegates to `WebhookHandlerCreator.create_handler()` — the GoF
+Factory Method. `BaseWebhookHandler` is the product hierarchy: it owns the
+template methods (`verify_signature`, `sanitize`, `build_replay_envelope`) and
+the single shared HMAC helper. Concrete handlers declare `source`,
+`secret_default`, optional `signature_prefix`, `mask_rules` and replay fields;
+each has a matching creator in `app/handlers/creators.py`. Only Stripe overrides
+verification because its signed message includes a timestamp.
 
-| Source | Handler | Signature in `X-Signature` | Notable masking | Replay fields |
-| --- | --- | --- | --- | --- |
-| `github` | `GitHubWebhookHandler` | `sha256=<HMAC-SHA256 hex>` | `sender.email`, `token` | `action`, `repository` |
-| `bkash` | `BkashWebhookHandler` | plain HMAC-SHA256 hex | `customer_msisdn` (last 4) | `trx_id`, `amount` |
-| `stripe` | `StripeWebhookHandler` | `t=<ts>,v1=<hex>` (+ tolerance) | card `number`, `receipt_email`, `api_key` | `id`, `type`, nested object |
+| Source | Creator | Handler | Signature in `X-Signature` |
+| --- | --- | --- | --- |
+| `github` | `GitHubHandlerCreator` | `GitHubWebhookHandler` | `sha256=<HMAC-SHA256 hex>` |
+| `bkash` | `BkashHandlerCreator` | `BkashWebhookHandler` | plain HMAC-SHA256 hex |
+| `stripe` | `StripeHandlerCreator` | `StripeWebhookHandler` | `t=<ts>,v1=<hex>` (+ tolerance) |
 
-Adding a fourth source needs one subclass and one `register` call — no route
-changes:
+Adding a fourth source needs a handler, a creator and one `register_creator`
+call — no routes or factory branches change:
 
 ```python
 from app.handlers.base import BaseWebhookHandler
+from app.handlers.creators import WebhookHandlerCreator
 from app.handlers.factory import WebhookHandlerFactory
 
 class PayPalHandler(BaseWebhookHandler):
@@ -70,7 +74,13 @@ class PayPalHandler(BaseWebhookHandler):
     secret_default = "a-strong-secret"
     replay_fields = ("id",)
 
-WebhookHandlerFactory.register(PayPalHandler)
+class PayPalCreator(WebhookHandlerCreator):
+    source = "paypal"
+
+    def create_handler(self) -> BaseWebhookHandler:
+        return PayPalHandler(self.secret)
+
+WebhookHandlerFactory.register_creator(PayPalCreator)
 ```
 
 ## Setup
