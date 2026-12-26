@@ -34,6 +34,8 @@ from app.handlers.creators import (
 from app.handlers.factory import WebhookHandlerFactory
 from app.handlers.github import GitHubWebhookHandler
 from app.handlers.stripe import StripeWebhookHandler
+from app.security.guards import SecurityGuard
+from app.security.redactor import redact_payload
 from app.storage import EventStore
 
 GITHUB_PAYLOAD = {
@@ -367,3 +369,313 @@ def test_logs_never_leak_secrets_or_pii(client: TestClient, caplog) -> None:
     assert "ghp_supersecretvalue" not in caplog.text
     assert "octocat@example.com" not in caplog.text
     assert AuditAction.EVENT_STORED.value in caplog.text
+
+
+def test_oversized_body_returns_413(client: TestClient) -> None:
+    big = b"x" * (main.MAX_BODY_BYTES + 1)
+    response = client.post(
+        "/webhooks/github", content=big, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 413
+    assert response.json()["detail"] == "Payload too large"
+    assert main.store.count() == 0
+
+
+def test_rate_limit_returns_429_after_repeated_failures(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(main, "guard", SecurityGuard(max_failures=2))
+    body = encode(GITHUB_PAYLOAD)
+    for _ in range(2):
+        response = client.post(
+            "/webhooks/github",
+            content=body,
+            headers={"Content-Type": "application/json", "X-Signature": "sha256=nope"},
+        )
+        assert response.status_code == 401
+    response = client.post(
+        "/webhooks/github", content=body, headers=github_headers(body, "evt-rate")
+    )
+    assert response.status_code == 429
+    assert main.store.count() == 0
+
+
+def test_replay_rejection_stale_timestamp_is_rejected(client: TestClient) -> None:
+    body = encode(GITHUB_PAYLOAD)
+    headers = github_headers(body, "evt-stale")
+    headers["X-Timestamp"] = str(int(time.time()) - 9999)
+    response = client.post("/webhooks/github", content=body, headers=headers)
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Stale timestamp"
+    assert main.store.count() == 0
+
+
+def test_duplicate_event_id_with_different_payload_is_idempotent(
+    client: TestClient,
+) -> None:
+    first_body = encode({"action": "push"})
+    second_body = encode({"action": "ping"})
+    first = client.post(
+        "/webhooks/github",
+        content=first_body,
+        headers=github_headers(first_body, "evt-dup"),
+    )
+    second = client.post(
+        "/webhooks/github",
+        content=second_body,
+        headers=github_headers(second_body, "evt-dup"),
+    )
+    assert first.json()["status"] == "processed"
+    assert second.json()["status"] == "duplicate_ignored"
+    stored = client.get("/webhooks/github/evt-dup").json()
+    assert stored["payload"] == {"action": "push"}
+    assert main.store.count() == 1
+
+
+def test_pii_redaction_in_stored_payload_and_audit(client: TestClient) -> None:
+    payload = {
+        "action": "push",
+        "token": "ghp_supersecretvalue",
+        "note": "mail octocat@example.com",
+    }
+    body = encode(payload)
+    response = client.post(
+        "/webhooks/github", content=body, headers=github_headers(body, "evt-pii")
+    )
+    assert response.status_code == 200
+    stored = client.get("/webhooks/github/evt-pii").json()
+    assert stored["payload"]["token"] == "***REDACTED***"
+    assert "ghp_supersecretvalue" not in json.dumps(stored)
+    for row in main.store.audit_trail("evt-pii"):
+        assert "ghp_supersecretvalue" not in json.dumps(row)
+        assert "octocat@example.com" not in json.dumps(row)
+
+
+def test_non_object_json_audit_detail_passes_through_redaction(
+    client: TestClient,
+) -> None:
+    body = b'[{"email": "octocat@example.com", "token": "ghp_secret"}]'
+    response = client.post(
+        "/webhooks/github", content=body, headers=github_headers(body)
+    )
+    assert response.status_code == 400
+    event_id = hashlib.sha256(body).hexdigest()
+    rows = main.store.audit_trail(event_id)
+    details = [row["detail"] for row in rows if row["detail"]]
+    assert details
+    assert all("octocat@example.com" not in detail for detail in details)
+    assert all("ghp_secret" not in detail for detail in details)
+
+
+def test_redact_payload_redacts_sensitive_keys_and_pii() -> None:
+    data = {
+        "token": "abc",
+        "nested": {
+            "password": "x",
+            "email": "octocat@example.com",
+            "phone": "01712345678",
+        },
+    }
+    redacted = redact_payload(data)
+    assert redacted["token"] == "[REDACTED]"
+    assert redacted["nested"]["password"] == "[REDACTED]"
+    assert "octocat@example.com" not in redacted["nested"]["email"]
+    assert "01712345678" not in redacted["nested"]["phone"]
+
+
+def test_safe_audit_entry_contains_request_id_source_event_id_status_and_timestamp(
+    client: TestClient,
+) -> None:
+    body = encode({"action": "push"})
+    response = client.post(
+        "/webhooks/github", content=body, headers=github_headers(body, "evt-safe")
+    )
+    assert response.status_code == 200
+    rows = main.store.audit_trail("evt-safe")
+    assert rows
+    for row in rows:
+        assert row["request_id"]
+        assert row["source"] == "github"
+        assert row["event_id"] == "evt-safe"
+        assert row["status"]
+        assert row["created_at"]
+
+
+def test_spoofed_signature_is_rejected(client: TestClient) -> None:
+    body = encode(GITHUB_PAYLOAD)
+    response = client.post(
+        "/webhooks/github",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Signature": "sha256=" + "0" * 64,
+        },
+    )
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid signature"
+    assert main.store.count() == 0
+
+
+def test_stale_stripe_timestamp_is_rejected(client: TestClient) -> None:
+    body = encode(STRIPE_PAYLOAD)
+    headers = stripe_headers(body, timestamp=int(time.time()) - 9999)
+    response = client.post("/webhooks/stripe", content=body, headers=headers)
+    assert response.status_code == 401
+    assert main.store.count() == 0
+
+
+def test_duplicate_trx_id_is_rejected(client: TestClient) -> None:
+    body = encode(BKASH_PAYLOAD)
+    first = client.post(
+        "/webhooks/bkash", content=body, headers=bkash_headers(body)
+    )
+    assert first.json()["status"] == "processed"
+    second_body = encode({"trx_id": "TXN001", "amount": 250})
+    second = client.post(
+        "/webhooks/bkash", content=second_body, headers=bkash_headers(second_body)
+    )
+    assert second.json()["status"] == "duplicate_ignored"
+    assert second.json()["message"] == "Duplicate transaction ignored"
+    assert main.store.count() == 1
+
+
+def test_bkash_rejects_non_positive_amount(client: TestClient) -> None:
+    payload = {"trx_id": "TXN-BAD", "amount": 0}
+    body = encode(payload)
+    response = client.post(
+        "/webhooks/bkash", content=body, headers=bkash_headers(body)
+    )
+    assert response.status_code == 400
+    assert (
+        response.json()["detail"]
+        == "Invalid payment payload: amount must be a positive number"
+    )
+    assert main.store.count() == 0
+
+
+def test_bkash_rejects_missing_trx_id(client: TestClient) -> None:
+    payload = {"amount": 100}
+    body = encode(payload)
+    response = client.post(
+        "/webhooks/bkash", content=body, headers=bkash_headers(body)
+    )
+    assert response.status_code == 400
+    assert (
+        response.json()["detail"]
+        == "Invalid payment payload: missing trx_id"
+    )
+    assert main.store.count() == 0
+
+
+def test_oversized_body_precedes_rate_limit(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(main, "guard", SecurityGuard(max_failures=1))
+    body = encode(GITHUB_PAYLOAD)
+    rejected = client.post(
+        "/webhooks/github",
+        content=body,
+        headers={"Content-Type": "application/json", "X-Signature": "sha256=nope"},
+    )
+    assert rejected.status_code == 401
+    big = b"x" * (main.MAX_BODY_BYTES + 1)
+    response = client.post(
+        "/webhooks/github",
+        content=big,
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 413
+    assert response.json()["detail"] == "Payload too large"
+
+
+def test_rate_limit_precedes_signature_check(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(main, "guard", SecurityGuard(max_failures=1))
+    body = encode(GITHUB_PAYLOAD)
+    rejected = client.post(
+        "/webhooks/github",
+        content=body,
+        headers={"Content-Type": "application/json", "X-Signature": "sha256=nope"},
+    )
+    assert rejected.status_code == 401
+    response = client.post(
+        "/webhooks/github", content=body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 429
+    assert response.json()["detail"] == "Rate limit exceeded"
+
+
+def test_audit_rows_never_contain_secrets_or_stack_traces(
+    client: TestClient,
+) -> None:
+    body = encode(GITHUB_PAYLOAD)
+    client.post(
+        "/webhooks/github",
+        content=body,
+        headers={"Content-Type": "application/json", "X-Signature": "sha256=nope"},
+    )
+    bad = encode({"trx_id": "TXN-BAD", "amount": -5})
+    client.post("/webhooks/bkash", content=bad, headers=bkash_headers(bad))
+    arr = b'[{"token": "ghp_secret", "email": "octocat@example.com"}]'
+    client.post(
+        "/webhooks/github", content=arr, headers=github_headers(arr)
+    )
+    ids = {hashlib.sha256(item).hexdigest() for item in (body, bad, arr)}
+    for event_id in ids:
+        for row in main.store.audit_trail(event_id):
+            dumped = json.dumps(row)
+            assert "ghp_secret" not in dumped
+            assert "ghp_supersecretvalue" not in dumped
+            assert "octocat@example.com" not in dumped
+            assert "Traceback" not in dumped
+
+
+def test_concurrent_duplicate_trx_id_only_one_succeeds(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    isolated_store = EventStore(db_path=str(tmp_path / "race.db"))
+
+    def attempt(index: int) -> bool:
+        return isolated_store.save_payment(
+            "TXN-RACE", "bkash", f"evt-race-{index}", {"trx_id": "TXN-RACE", "amount": 10}
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(attempt, range(8)))
+    assert results.count(True) == 1
+    assert isolated_store.count() == 1
+
+
+def test_replay_nonce_window_blocks_duplicate_source_event_id(
+    client: TestClient,
+) -> None:
+    body = encode(GITHUB_PAYLOAD)
+    first = client.post(
+        "/webhooks/github", content=body, headers=github_headers(body, "evt-nonce")
+    )
+    assert first.json()["status"] == "processed"
+    assert main.store.is_replay_nonce(
+        "github", "evt-nonce", main.guard.max_age_seconds
+    )
+    second = client.post(
+        "/webhooks/github", content=body, headers=github_headers(body, "evt-nonce")
+    )
+    assert second.json()["status"] == "duplicate_ignored"
+    assert main.store.count() == 1
+
+
+def test_structured_logs_hash_identifiers(client: TestClient, caplog) -> None:
+    caplog.set_level(logging.INFO, logger="payloadshield")
+    body = encode(GITHUB_PAYLOAD)
+    client.post(
+        "/webhooks/github", content=body, headers=github_headers(body, "evt-hash-log")
+    )
+    assert "evt-hash-log" not in caplog.text
+    assert any(
+        getattr(record, "event_id", "").startswith("sha256:")
+        and getattr(record, "request_id", "").startswith("sha256:")
+        for record in caplog.records
+    )
+    assert "ghp_supersecretvalue" not in caplog.text
+    assert "octocat@example.com" not in caplog.text

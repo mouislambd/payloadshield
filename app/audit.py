@@ -1,7 +1,8 @@
 """Structured JSON logging and the request/event audit trail vocabulary.
 
-Only correlation identifiers, source names and fixed outcome codes are logged.
-Payloads, signatures and secrets are never passed to :func:`log_audit`.
+Only hashed correlation identifiers, source names and fixed outcome codes are
+emitted to logs. Payloads, signatures, secrets and stack traces are never passed
+to :func:`log_audit`.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 from app.config import settings
+from app.security.redactor import hash_identifier, redact_payload
 
 LOGGER_NAME = "payloadshield"
 LOG_FIELDS = (
@@ -34,12 +36,15 @@ class AuditAction(StrEnum):
     SIGNATURE_INVALID = "webhook.signature_invalid"
     SIGNATURE_VERIFIED = "webhook.signature_verified"
     JSON_INVALID = "webhook.json_invalid"
+    PAYMENT_INVALID = "webhook.payment_invalid"
     EVENT_STORED = "webhook.event_stored"
     DUPLICATE_IGNORED = "webhook.duplicate_ignored"
     EVENT_FETCHED = "webhook.event_fetched"
     EVENT_NOT_FOUND = "webhook.event_not_found"
     REPLAY_BUILT = "webhook.replay_built"
     UNSUPPORTED_SOURCE = "webhook.unsupported_source"
+    RATE_LIMITED = "webhook.rate_limited"
+    TIMESTAMP_STALE = "webhook.timestamp_stale"
 
 
 class AuditStatus(StrEnum):
@@ -93,10 +98,15 @@ logger = configure_logging()
 
 
 def log_audit(action: AuditAction, **fields: Any) -> None:
-    """Emit a structured log line, discarding any unexpected fields."""
+    """Emit a structured log line with hashed identifiers and redacted details."""
     safe_fields = {
         key: value for key, value in fields.items() if key in LOG_FIELDS
     }
+    for key in ("request_id", "event_id"):
+        if safe_fields.get(key) is not None:
+            safe_fields[key] = hash_identifier(safe_fields[key])
+    if safe_fields.get("detail") is not None:
+        safe_fields["detail"] = redact_payload(safe_fields["detail"])
     logger.info(action.value, extra=safe_fields)
 
 

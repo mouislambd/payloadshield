@@ -230,3 +230,22 @@ with TestClient(app) as client:
 ```bash
 python -m pytest -q
 ```
+
+## Threat Model and Residual Risks
+
+### Protected by this service
+
+- **Ingestion order (fail-closed):** the request body is size-checked (413) before the rate-limit check (429), which runs before signature/timestamp verification (401). Duplicate `(source, event_id)` is ignored, and payment callbacks (`bkash`/`nagad`-style payloads) are validated (non-empty `trx_id`, positive `amount`) and duplicates are rejected via a dedicated `transactions` table keyed by `trx_id` (primary key), so duplicate transactions cannot race past the check.
+- **Signature verification:** HMAC verification is timing-safe (`hmac.compare_digest`) and per source/protocol (GitHub `sha256=`, bKash plain hex, Stripe `t=..,v1=..` with tolerance). A spoofed signature is rejected with 401 and is recorded as a failure (rate limiting).
+- **Timestamp tolerance (replay window):** stale timestamps are rejected with 401.
+- **Idempotency / replay protection:** duplicate `(source, event_id)` is ignored (`duplicate_ignored`), backed by an atomic `replay_nonces` ledger scoped to the timestamp tolerance window (`SecurityGuard.max_age_seconds`). Payment callbacks (`bkash`/`nagad`-style payloads) are validated (non-empty `trx_id`, positive `amount`) and duplicates are rejected via a dedicated `transactions` table keyed by `trx_id` (primary key), so duplicate transactions cannot race past the check.
+- **PII/secret redaction:** every audit `detail` and every HTTP error detail passes through `app/security/redactor.py`; unhandled exceptions produce a redacted `500 {"detail":"Internal server error"}` with no stack traces. Structured log lines contain only SHA-256 hashed correlation identifiers, source names and fixed outcome codes. The private SQLite audit table retains raw correlation ids for operator lookup, never payloads, secrets or stack traces.
+
+### Residual risks (out of scope)
+
+- No authentication/authorization on the webhook endpoints; they are intended for internal, network-reachable callers.
+- No cryptographic verification of the transport (no TLS upstream/downstream guarantees in this repo).
+- Payload validation is schema-light: unknown fields are kept; only `tx_id`-style payment fields are enforced.
+- SQLite is file-based with default concurrency settings; it is not a hardened production database (no WAL tuning, connection pooling limits, encryption at rest).
+- Replay protection is idempotency/nonce-based within the configured tolerance window; an attacker who fully controls both the signature and a fresh `event_id`/`trx_id` can still submit a distinct new event.
+- The audit trail logs identifiers (request/event ids, source) but not payloads or signatures.

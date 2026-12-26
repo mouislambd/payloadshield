@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Iterator
 
 from app.config import settings
+
+
+class _ReplayConflict(Exception):
+    """Internal signal that a (source, nonce) replay window is still active."""
 
 
 class EventStore:
@@ -48,6 +53,25 @@ class EventStore:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS transactions (
+                    trx_id TEXT PRIMARY KEY,
+                    source  TEXT NOT NULL,
+                    event_id TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS replay_nonces (
+                    source  TEXT NOT NULL,
+                    nonce   TEXT NOT NULL,
+                    seen_at REAL NOT NULL,
+                    PRIMARY KEY (source, nonce)
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS webhook_audit (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     request_id  TEXT NOT NULL,
@@ -61,18 +85,64 @@ class EventStore:
                 """
             )
 
+    @staticmethod
+    def _claim_nonce(
+        connection: sqlite3.Connection,
+        source: str,
+        nonce: str,
+        window_seconds: int,
+    ) -> None:
+        """Atomically claim ``(source, nonce)`` inside the caller's transaction."""
+        now = time.time()
+        row = connection.execute(
+            "SELECT seen_at FROM replay_nonces WHERE source = ? AND nonce = ?",
+            (source, nonce),
+        ).fetchone()
+        if row is not None and now - float(row["seen_at"]) <= window_seconds:
+            raise _ReplayConflict
+        connection.execute(
+            """
+            INSERT INTO replay_nonces (source, nonce, seen_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(source, nonce) DO UPDATE SET seen_at = excluded.seen_at
+            """,
+            (source, nonce, now),
+        )
+
+    def is_replay_nonce(
+        self, source: str, nonce: str, window_seconds: int
+    ) -> bool:
+        """Return whether ``(source, nonce)`` was seen within the replay window."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT seen_at FROM replay_nonces WHERE source = ? AND nonce = ?",
+                (source, nonce),
+            ).fetchone()
+        return row is not None and time.time() - float(row["seen_at"]) <= window_seconds
+
     def save_event(
-        self, event_id: str, source: str, status: str, payload: dict
+        self,
+        event_id: str,
+        source: str,
+        status: str,
+        payload: dict,
+        *,
+        replay_window_seconds: int = 0,
     ) -> bool:
         """Insert an event atomically.
 
-        Returns True when inserted, False when the event_id already exists.
+        Returns True when inserted, False when the event_id already exists or
+        when the ``(source, event_id)`` replay window is still active.
         An existing row is never overwritten.
         """
         payload_json = json.dumps(payload, sort_keys=True)
         created_at = datetime.now(timezone.utc).isoformat()
         try:
             with self._connect() as connection:
+                if replay_window_seconds > 0:
+                    self._claim_nonce(
+                        connection, source, event_id, replay_window_seconds
+                    )
                 connection.execute(
                     """
                     INSERT INTO webhook_events
@@ -82,7 +152,7 @@ class EventStore:
                     (event_id, source, status, payload_json, created_at),
                 )
             return True
-        except sqlite3.IntegrityError:
+        except (sqlite3.IntegrityError, _ReplayConflict):
             return False
 
     def get_event(self, event_id: str, source: str | None = None) -> dict | None:
@@ -107,6 +177,48 @@ class EventStore:
             "payload": json.loads(row["payload_json"]),
             "created_at": row["created_at"],
         }
+
+    def save_payment(
+        self,
+        trx_id: str,
+        source: str,
+        event_id: str,
+        payload: dict,
+        *,
+        replay_window_seconds: int = 0,
+    ) -> bool:
+        """Atomically store a payment transaction, replay nonce and its event.
+
+        The ``transactions.trx_id`` primary key makes duplicate-transaction
+        races impossible: only the first request for a given ``trx_id``
+        inserts anything; later ones get ``False`` and store nothing.
+        """
+        payload_json = json.dumps(payload, sort_keys=True)
+        created_at = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._connect() as connection:
+                if replay_window_seconds > 0:
+                    self._claim_nonce(
+                        connection, source, event_id, replay_window_seconds
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO transactions (trx_id, source, event_id)
+                    VALUES (?, ?, ?)
+                    """,
+                    (trx_id, source, event_id),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO webhook_events
+                        (event_id, source, status, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (event_id, source, "processed", payload_json, created_at),
+                )
+            return True
+        except (sqlite3.IntegrityError, _ReplayConflict):
+            return False
 
     def count(self) -> int:
         """Total stored events (primarily useful for tests/observability)."""
