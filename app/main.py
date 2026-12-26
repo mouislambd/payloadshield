@@ -10,7 +10,6 @@ from typing import Any, NoReturn
 from uuid import uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
 
 from app.audit import (
     AuditAction,
@@ -27,6 +26,8 @@ from app.models import (
     WebhookEventResult,
 )
 from app.security.guards import SecurityGuard
+from app.security.locks import DedupLock, build_dedup_lock
+from app.security.middleware import SecurityMiddleware
 from app.security.redactor import redact_payload
 from app.storage import EventStore
 
@@ -40,8 +41,21 @@ app = FastAPI(
     version="1.0.0",
 )
 
+# SecurityMiddleware owns request-id assignment/forwarding, the raw-body
+# size cap (413), strict response security headers, and redacted 500s.
+# It is added before the ``audit_request`` middleware below, so the audit
+# middleware (registered later) wraps it and still records the final
+# outcome of 413/500 responses it produces. Either way it runs before
+# every route handler, preserving the ingestion pipeline order.
+app.add_middleware(SecurityMiddleware, max_body_bytes=MAX_BODY_BYTES)
+
 store = EventStore()
 guard = SecurityGuard()
+
+
+def _dedup_lock() -> DedupLock:
+    """Resolve the configured dedup lock against the active store."""
+    return build_dedup_lock(store)
 
 
 def redact_for_audit(value: Any) -> Any:
@@ -105,48 +119,24 @@ def _audit(
     )
 
 
-def _redacted_detail_or(detail: Any) -> str:
-    """Redact a constant/detail value for use in JSON error responses."""
-    redacted = redact_detail(detail)
-    return redacted if redacted is not None else ""
-
-
-@app.middleware("http")
-async def enforce_max_body_size(request: Request, call_next):
-    """Reject request bodies larger than ``MAX_BODY_BYTES`` with 413."""
-    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
-            try:
-                if int(content_length) > MAX_BODY_BYTES:
-                    return JSONResponse(
-                        status_code=413,
-                        content={"detail": _redacted_detail_or("Payload too large")},
-                    )
-            except ValueError:
-                pass
-        body = await request.body()
-        if len(body) > MAX_BODY_BYTES:
-            return JSONResponse(
-                status_code=413,
-                content={"detail": _redacted_detail_or("Payload too large")},
-            )
-    return await call_next(request)
-
-
 @app.middleware("http")
 async def audit_request(request: Request, call_next):
-    """Attach a correlation id and record every request's final outcome."""
-    request_id = uuid4().hex
-    request.state.request_id = request_id
+    """Record every request's final outcome.
+
+    The correlation id is assigned/forwarded and exposed as a response
+    header by ``SecurityMiddleware`` (see above); it is only read back
+    from request state here for the audit row, after downstream ran.
+    """
     started = time.perf_counter()
     status_code = 500
     try:
         response = await call_next(request)
         status_code = response.status_code
-        response.headers["X-Request-Id"] = request_id
         return response
     finally:
+        request_id = getattr(request.state, "request_id", "") or request.headers.get(
+            "x-request-id", ""
+        )
         _audit(
             AuditAction.REQUEST_COMPLETED,
             status_for_http(status_code),
@@ -244,10 +234,9 @@ async def receive_webhook(
 ) -> WebhookEventResult:
     request_id: str = getattr(request.state, "request_id", uuid4().hex)
 
-    # 1. max body size (413)
+    # 1. max body size (413) is enforced by SecurityMiddleware before
+    #    this handler runs; the buffered raw body is replayed verbatim.
     raw_body = await request.body()
-    if len(raw_body) > MAX_BODY_BYTES:
-        _http_error(413, "Payload too large")
 
     # 2. rate limit check (429)
     if guard.is_rate_limited(source):
@@ -301,7 +290,7 @@ async def receive_webhook(
         _http_error(401, "Stale timestamp")
 
     # 5. atomic idempotency / replay-nonce check on (source, event_id)
-    if store.get_event(event_id, source) is not None or store.is_replay_nonce(
+    if store.get_event(event_id, source) is not None or _dedup_lock().is_replay(
         source, event_id, guard.max_age_seconds
     ):
         _audit(
@@ -354,16 +343,25 @@ async def receive_webhook(
 
     # 7. handler dispatch: sanitize via the polymorphic handler, then persist
     sanitized = handler.sanitize(payload)
-    if source in PAYMENT_SOURCES and trx_id is not None:
-        # Atomic duplicate-transaction check via the transactions PK.
-        inserted = store.save_payment(
-            trx_id,
-            source,
-            event_id,
-            sanitized,
-            replay_window_seconds=guard.max_age_seconds,
+    lock = _dedup_lock()
+    if not lock.acquire_event(source, event_id, guard.max_age_seconds):
+        _audit(
+            AuditAction.DUPLICATE_IGNORED,
+            AuditStatus.DUPLICATE,
+            request_id=request_id,
+            source=source,
+            event_id=event_id,
+            detail="duplicate event id or replay nonce ignored",
         )
-        if not inserted:
+        return WebhookEventResult(
+            event_id=event_id,
+            source=source,
+            status="duplicate_ignored",
+            message="Duplicate event ignored",
+        )
+    if trx_id is not None:
+        if not lock.acquire_transaction(trx_id, source, event_id):
+            lock.release_event(source, event_id)
             _audit(
                 AuditAction.DUPLICATE_IGNORED,
                 AuditStatus.DUPLICATE,
@@ -378,14 +376,11 @@ async def receive_webhook(
                 status="duplicate_ignored",
                 message="Duplicate transaction ignored",
             )
-    else:
-        inserted = store.save_event(
-            event_id,
-            source,
-            "processed",
-            sanitized,
-            replay_window_seconds=guard.max_age_seconds,
-        )
+    inserted = store.save_event(event_id, source, "processed", sanitized)
+    if not inserted:
+        lock.release_event(source, event_id)
+        if trx_id is not None:
+            lock.release_transaction(trx_id)
     if inserted:
         _audit(
             AuditAction.EVENT_STORED,
@@ -474,14 +469,3 @@ def replay_event(
         replayed_at=datetime.now(timezone.utc).isoformat(),
     )
 
-
-@app.exception_handler(Exception)
-async def unhandled_exception_handler(
-    request: Request, exc: Exception
-) -> JSONResponse:
-    """Fail closed: redacted 500 response, no stack traces or secret leaks."""
-    redacted_detail = redact_detail("Internal server error")
-    return JSONResponse(
-        status_code=500,
-        content={"detail": redacted_detail if redacted_detail else ""},
-    )
